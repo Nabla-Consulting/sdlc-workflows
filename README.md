@@ -1,7 +1,8 @@
 # sdlc-workflows
 
-Shared pull request review for GitHub Actions: one review guide, one verdict rule.
+Shared pull request checks for GitHub Actions: one test runner, one review guide, one verdict rule.
 
+- `test/`: checks out, sets up `python`, `node`, `dotnet` or `gradle`, and runs the repo's test command.
 - `review/`: reviews a pull request against `REVIEW.md` and fails unless the last line passes it.
 - `fix/`: answers an `@claude` comment, up to three rounds.
 - `REVIEW.md`: the shared guide. A repo adds its own points in `REVIEW.local.md`, read from the base branch.
@@ -23,6 +24,20 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
 ```
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: Nabla-Consulting/sdlc-workflows/test@stable
+        with:
+          runtime: python
+          version: "3.12"
+          command: python -m unittest
+```
+
+A job that needs services or secrets writes its own steps instead.
 
 ## Releases
 

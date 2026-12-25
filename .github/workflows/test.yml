@@ -12,3 +12,27 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: bash tests/test_verdict.sh
+      # The test action: passing tests pass, failing tests fail.
+      - name: Passing tests
+        uses: ./test
+        with:
+          runtime: python
+          version: "3.12"
+          command: |
+            printf 'import unittest\nclass T(unittest.TestCase):\n    def test(self): pass\n' > test_sample.py
+            python -m unittest test_sample
+      - name: Failing tests
+        id: failing
+        continue-on-error: true
+        uses: ./test
+        with:
+          runtime: python
+          version: "3.12"
+          command: |
+            printf 'import unittest\nclass T(unittest.TestCase):\n    def test(self): self.fail("on purpose")\n' > test_sample.py
+            touch "$RUNNER_TEMP/ran"
+            python -m unittest test_sample
+      - name: The failing tests failed the action
+        env:
+          OUTCOME: ${{ steps.failing.outcome }}
+        run: test -f "$RUNNER_TEMP/ran" && test "$OUTCOME" = failure

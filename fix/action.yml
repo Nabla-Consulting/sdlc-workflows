@@ -1,0 +1,70 @@
+name: AI fix round
+description: Answers an @claude comment on a pull request, up to a limit of rounds.
+inputs:
+  claude_code_oauth_token:
+    description: Claude Code OAuth token.
+    required: true
+  model:
+    description: Model alias for the fix.
+    default: sonnet
+  max_fix_rounds:
+    description: Fix rounds allowed per pull request.
+    default: "3"
+outputs:
+  changed:
+    description: "true when the round pushed to a pull request that is ready for review."
+    value: ${{ steps.after.outputs.changed }}
+runs:
+  using: composite
+  steps:
+    - name: Count fix rounds
+      id: rounds
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR: ${{ github.event.issue.number }}
+        MAX: ${{ inputs.max_fix_rounds }}
+      run: |
+        rounds=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+          --jq '.[] | select(.user.type != "Bot") | select(.body | contains("@claude")) | .id' | wc -l)
+        if [ "$rounds" -gt "$MAX" ]; then
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body "Fix round limit reached ($MAX); a person takes it from here."
+          echo "allowed=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "allowed=true" >> "$GITHUB_OUTPUT"
+        fi
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      if: steps.rounds.outputs.allowed == 'true'
+      with:
+        fetch-depth: 0
+    - name: Check out the pull request branch
+      if: steps.rounds.outputs.allowed == 'true'
+      id: before
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR: ${{ github.event.issue.number }}
+      run: |
+        gh pr checkout "$PR"
+        echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+    - uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1
+      if: steps.rounds.outputs.allowed == 'true'
+      with:
+        claude_code_oauth_token: ${{ inputs.claude_code_oauth_token }}
+        github_token: ${{ github.token }}
+        claude_args: --model ${{ inputs.model }} --max-turns 40
+    - name: Check whether the fix changed the pull request
+      id: after
+      if: steps.rounds.outputs.allowed == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR: ${{ github.event.issue.number }}
+        BEFORE: ${{ steps.before.outputs.sha }}
+      run: |
+        now=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json headRefOid,isDraft --jq '"\(.headRefOid) \(.isDraft)"')
+        if [ "${now% *}" != "$BEFORE" ] && [ "${now#* }" = "false" ]; then
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "changed=false" >> "$GITHUB_OUTPUT"
+        fi

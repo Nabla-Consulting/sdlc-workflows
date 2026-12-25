@@ -37,6 +37,7 @@ runs:
           git show "origin/$base:REVIEW.local.md" > .sdlc-review/REVIEW.local.md
         fi
     - uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1
+      id: claude
       with:
         claude_code_oauth_token: ${{ inputs.claude_code_oauth_token }}
         allowed_bots: ${{ inputs.allowed_bots }}
@@ -57,12 +58,16 @@ runs:
         PR: ${{ github.event.pull_request.number || github.event.issue.number }}
         START: ${{ steps.start.outputs.at }}
         HERE: ${{ github.action_path }}
+        RUN_LOG: ${{ steps.claude.outputs.execution_file }}
       run: |
         # Only this run's comment from the workflow's own bot counts.
         id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
           --jq ".[] | select(.user.login == \"github-actions[bot]\" and .created_at >= \"$START\") | select(.body | contains(\"Verdict:\")) | .id" \
           | tail -n 1)
-        if [ -z "$id" ]; then echo "::error::The review posted no verdict"; exit 1; fi
+        if [ -z "$id" ]; then
+          jq -r '.[] | select(.type == "result") | .result' "$RUN_LOG" || true
+          echo "::error::The review posted no verdict"; exit 1
+        fi
         if gh api "repos/$GITHUB_REPOSITORY/issues/comments/$id" --jq .body | bash "$HERE/verdict.sh"; then
           echo "Review passed"
         else

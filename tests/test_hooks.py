@@ -63,10 +63,17 @@ class WiredHooks(unittest.TestCase):
         self.assertEqual(list(self.hooks), ["PreToolUse"])
         self.assertEqual(self.hooks["PreToolUse"][0]["matcher"].split("|"), [*EDITS, "Bash", "PowerShell"])
 
-    def test_protected_edit_is_denied(self):
+    def test_protected_edit_only_warns(self):
         result = self.write("infra/main.tf")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+        output = json.loads(result.stdout)["hookSpecificOutput"]
+        self.assertNotIn("permissionDecision", output)
+        self.assertIn("SDLC-PATH-001", output["additionalContext"])
+
+    def test_secret_is_denied(self):
+        result = self.call("PreToolUse", "Write", {"file_path": str(self.repo / "src/app.py"),
+                                                   "content": "key = 'AKIA" + "A" * 16 + "'\n"})
+        self.assertIn('"deny"', result.stdout, result.stderr)
 
     def test_normal_edit_is_allowed(self):
         result = self.write("src/app.py")

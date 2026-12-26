@@ -5,18 +5,19 @@ Installed globally and in each repo (`.claude/hooks/pm/`): repo settings load on
 the repo root, so the global copy finds the repo from the edited file or the shell command instead.
 Folders without a repo `.pm/config.yaml` are left alone.
 
-  pre   Write/Edit: protected paths, once the kit is on the default branch, and secrets outside ignored `.env*`.
+  pre   Write/Edit: secrets outside ignored `.env*` are blocked; a protected path only warns.
         Shell: agents merge pull requests only once all checks pass and they aren't behind the default
         branch, never push to main, and run deploy commands only within the window `pm ship` opens when
-        the owner approves a release. Merging, `pm ship` and deploying work only in a session started in that
-        repo (`CLAUDE_PROJECT_DIR`), worktrees included. Pull requests labeled `needs-human:merge` are the owner's to merge.
-        The same checks apply to the repo a merge names, and to MCP merge tools where the hook matches them.
+        the owner approves a release. `pm ship` and deploying work only in a session started in that repo
+        (`CLAUDE_PROJECT_DIR`), worktrees included; a merge works from any session and is checked against
+        the repo it merges in. Pull requests labeled `needs-human:merge` or `hold` are the owner's.
+        The same checks apply to MCP merge tools where the hook matches them.
   post  Write/Edit: runs the lint commands from `.pm/config.yaml` on the edited file. The global copy skips a
         file whose repo runs its own `post` hook in this session, so the lint runs once.
 
 For a tool call that the project's own settings already send to the repo's kit copy, the plugin's copy runs
-only the session gate (older kit copies have none), so no other check runs twice. It keeps the tools that the
-kit's matcher skips.
+only the `pm ship` and deploy session gate (older kit copies have none), so no other check runs twice. It keeps
+the tools that the kit's matcher skips.
 
 Every block ends with `[<rule id> <name> <version>]`: the IDs are listed in `policy/sdlc.yaml`, which also
 gives the name and version. Where that file isn't beside the hook (a repo's kit copy), they are `sdlc unknown`.
@@ -26,6 +27,7 @@ Shell writes are not covered: the gates guide agents, they don't sandbox them.
 
 from __future__ import annotations
 
+import base64
 import fnmatch
 import json
 import os
@@ -37,6 +39,8 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -50,14 +54,18 @@ GH_TIMEOUT_S = 8
 LINT_TIMEOUT_S = 60
 # The harness runs the tool anyway when a hook times out, so `pre` blocks first; keep this below that timeout.
 PRE_DEADLINE_S = 45
+# `pre` calls end this long before the deadline, so a hung one reports what it was doing.
+DEADLINE_MARGIN_S = 3
+MIN_TIMEOUT_S = 0.1
+DEADLINE: float | None = None  # monotonic time the `pre` run's calls must end by
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 EDIT_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 SHELL_TOOLS = ("Bash", "PowerShell")
 MAIN = ("main", "master")
-DEFAULT_REFS = ("origin/HEAD", "origin/main", "origin/master")
 ENV_FILES = ".env*"
 CHECKS_OK = ("SUCCESS", "NEUTRAL", "SKIPPED")
-MERGE_LABEL = "needs-human:merge"  # the pull request waits for the owner
+# A pull request with one of these labels waits for the owner.
+WAIT_LABELS = ("needs-human:merge", "hold")
 HOOK_DIR = ".claude/hooks/pm"  # where a repo's kit keeps its own copy of this file
 MODE_RXS = {mode: re.compile(r"lifecycle\.py[\x22\x27]?\s+%s\b" % mode) for mode in ("pre", "post")}
 EVENTS = {"pre": "PreToolUse", "post": "PostToolUse"}
@@ -99,6 +107,10 @@ class HookError(RuntimeError):
     pass
 
 
+class Notice(str):
+    """A finding that warns the model and lets the call through."""
+
+
 def policy_label() -> str:
     """`<name> <version>` of the policy behind the rules."""
     for path in POLICY_FILES:
@@ -115,11 +127,16 @@ def tagged(rule: str, reason: str) -> str:
     return f"{reason} [{rule} {policy_label()}]"
 
 
-def run(cwd: Path, *cmd: str, timeout: int = GH_TIMEOUT_S) -> str:
+def time_left() -> float:
+    """A call's timeout: what is left of the run's budget, or the usual one outside `pre`."""
+    return GH_TIMEOUT_S if DEADLINE is None else max(MIN_TIMEOUT_S, DEADLINE - time.monotonic())
+
+
+def run(cwd: Path, *cmd: str, timeout: float | None = None) -> str:
     # Windows can't start shims like npx.cmd by bare name without a shell; resolve them first.
     cmd = (shutil.which(cmd[0]) or cmd[0], *cmd[1:])
     r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                       timeout=timeout, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+                       timeout=timeout or time_left(), stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
     if r.returncode != 0:
         raise HookError(f"{cmd[0]}: {(r.stderr.strip() or r.stdout.strip())[:400]}")
     return r.stdout.strip()
@@ -282,7 +299,7 @@ def push_gate(words: list[str], branch: str | None, loops: dict[str, list[str]])
 
 def unknown_folder() -> str:
     return tagged("SDLC-MERGE-010", "merge gate: can't work out which repo this merges or pushes in. "
-                  "Use a literal path, and push a branch rather than main.")
+                  "Use a literal path and repo name, and push a branch rather than main.")
 
 
 def strip(words: list[str], variables: dict[str, str]) -> list[str]:
@@ -317,15 +334,16 @@ def missing_checks(rollup: list[dict], required: list[str]) -> list[str]:
     return [name for name in required if name not in passed]
 
 
-def behind_default(top: Path, seen: dict) -> str | None:
+def behind_default(top: Path, seen: dict, early: tuple[str, Future] | None = None) -> str | None:
     """Why the pull request is too old to merge: its checks ran without commits now on the default branch."""
     try:
         repo = PR_URL_RX.search(seen.get("url") or "")
         head = seen.get("headRefOid")
         if not repo or not head:
             raise ValueError("no head commit or URL for the pull request")
-        # `HEAD` in a compare is the repository's default branch.
-        behind = int(run(top, "gh", "api", f"repos/{repo.group(1)}/compare/HEAD...{head}", "--jq", ".behind_by"))
+        # `early` counts only when it compared the pull request that was read.
+        same = early and seen["url"].lower().endswith(early[0])
+        behind = int(early[1].result() if same else compare(top, repo.group(1), head))
     except (HookError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
         return tagged("SDLC-MERGE-008", "merge gate: couldn't tell whether this pull request is behind the default "
                       f"branch, so it stays open: {str(exc).splitlines()[0]}")
@@ -336,11 +354,13 @@ def behind_default(top: Path, seen: dict) -> str | None:
     return None
 
 
+@lru_cache(maxsize=None)  # per run: `decide` clears it
 def git_common(where: Path) -> str:
     common = Path(run(where, "git", "rev-parse", "--git-common-dir"))
     return os.path.normcase(os.path.realpath(common if common.is_absolute() else where / common))
 
 
+@lru_cache(maxsize=None)  # per run: `decide` clears it
 def origin_slug(where: Path) -> str | None:
     try:
         found = REMOTE_RX.search(run(where, "git", "remote", "get-url", "origin"))
@@ -366,17 +386,6 @@ def started_in(top: Path | None, repo: str | None) -> bool:
         return slug is not None and origin_slug(Path(start)) == slug
     except (HookError, OSError, subprocess.TimeoutExpired):
         return False
-
-
-def has_kit(repo: str, where: Path) -> bool:
-    """Whether the named GitHub repo is pm-managed; when that can't be read, it counts as managed."""
-    try:
-        run(where, "gh", "api", f"repos/{repo}/contents/{CONFIG}", "--jq", ".path")
-    except HookError as exc:
-        return "404" not in str(exc)
-    except (OSError, subprocess.TimeoutExpired):
-        return True
-    return True
 
 
 def merge_words(args: list[str]) -> tuple[str | None, list[str]]:
@@ -412,37 +421,9 @@ def merge_target(args: list[str], rest: list[str]) -> str | None:
     return url.group(1) if url else None
 
 
-def target_top(repo: str | None) -> Path | None:
-    """The session's checkout of the repo a merge names, whose config rules that merge."""
-    if not repo or "$" in repo or not started_in(None, repo):
-        return None
-    return repo_top(Path(os.environ["CLAUDE_PROJECT_DIR"]))
-
-
 def outside(what: str, where: str) -> str:
     return tagged("SDLC-SESSION-001", f"session gate: this session didn't start in the repo it would {what}. "
                   f"Start the session in {where} and do it there.")
-
-
-def checkout_of(repo: str, where: Path | None) -> str:
-    """The folder to start a session in: the target's checkout when `where` is in one."""
-    top = repo_top(where) if where else None
-    if top and origin_slug(top) == repo.lower():
-        return str(top)
-    return f"a checkout or worktree of {repo}"
-
-
-def session_gate(folder: Path | None, args: list[str], rest: list[str]) -> str | None:
-    """Agents merge only from a session started in the target repo."""
-    repo = merge_target(args, rest)
-    top = repo_top(folder) if folder else None
-    if repo and "$" not in repo:
-        if started_in(None, repo) or not has_kit(repo, folder if folder and folder.is_dir() else Path.cwd()):
-            return None
-        return outside("merge in", checkout_of(repo, folder))
-    if top is None or started_in(top, None):
-        return None
-    return outside("merge in", str(top))
 
 
 def unread(why: str) -> str:
@@ -450,28 +431,51 @@ def unread(why: str) -> str:
                   f"merge gate: couldn't read the pull request's checks, so it stays open: {why}")
 
 
-def mcp_gate(args: dict, cwd: str, session_only: bool = False) -> str | None:
+def target_rules(repo: str, folder: Path | None) -> tuple[Path, dict] | str | None:
+    """(folder to run `gh` in, config) for a merge in the named repo; None when that repo has no kit.
+
+    A checkout the session or command is in answers locally; otherwise the config is read from the repo's
+    default branch. A string is why the merge stays blocked.
+    """
+    for start in (folder, os.environ.get("CLAUDE_PROJECT_DIR")):
+        top = repo_top(Path(start)) if start else None
+        if top and origin_slug(top) == repo.lower():
+            return top, config(top)
+    where = folder if folder and folder.is_dir() else Path.cwd()
+    try:
+        content = run(where, "gh", "api", f"repos/{repo}/contents/{CONFIG}", "--jq", ".content")
+        return where, yamlite.loads(base64.b64decode(content).decode("utf-8"))
+    except HookError as exc:
+        return None if "404" in str(exc) else unread(str(exc).splitlines()[0])
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        return unread(str(exc).splitlines()[0])
+
+
+def mcp_gate(args: dict, cwd: str) -> str | None:
     owner, name = args.get("owner"), args.get("repo")
     if not owner or not name:
-        return outside("merge in", "a checkout or worktree of the repo being merged")
+        return unread("the call names no `owner` and `repo`.")
     repo = f"{owner}/{name}"
-    if not started_in(None, repo):
-        return outside("merge in", checkout_of(repo, Path(cwd))) if has_kit(repo, Path.cwd()) else None
-    top = None if session_only else target_top(repo)
-    if top is None:
-        return None
+    rules = target_rules(repo, Path(cwd))
+    if rules is None or isinstance(rules, str):
+        return rules
     number = str(args.get("pullNumber") or "")
     if not re.fullmatch(r"[1-9]\d*", number):
         return unread("the call names no `pullNumber`.")
     words = ["pr", "merge", number]
-    return checked_merge(top, [*words, "-R", repo], words)
+    return checked_merge(rules[0], [*words, "-R", repo], words, rules[1])
 
 
-def checked_merge(top: Path, args: list[str], rest: list[str]) -> str | None:
+def compare(top: Path, repo: str, head: str) -> str:
+    # `HEAD` in a compare is the repository's default branch.
+    return run(top, "gh", "api", f"repos/{repo}/compare/HEAD...{head}", "--jq", ".behind_by")
+
+
+def checked_merge(top: Path, args: list[str], rest: list[str], conf: dict | None = None) -> str | None:
     """Agents merge a pull request once every check passed, with a success for each of `merge_checks`,
     and while it isn't behind the default branch.
 
-    One labeled `needs-human:merge` is never theirs to merge.
+    One labeled `needs-human:merge` or `hold` is never theirs to merge.
     """
     if "--admin" in args:
         return tagged("SDLC-MERGE-001", "merge gate: `--admin` skips branch protection; agents never use it.")
@@ -486,36 +490,63 @@ def checked_merge(top: Path, args: list[str], rest: list[str]) -> str | None:
         pr = rest[2] if len(rest) > 2 else None
     view = ["gh", "pr", "view", *([pr] if pr else []), *(["-R", repo] if repo else []),
             "--json", "statusCheckRollup,labels,headRefOid,url"]
-    try:
-        seen = json.loads(run(top, *view))
-        rollup = seen.get("statusCheckRollup") or []
-    except (HookError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
-        return unread(str(exc).splitlines()[0])
-    if any(label.get("name") == MERGE_LABEL for label in seen.get("labels") or []):
-        return tagged("SDLC-MERGE-004", f"merge gate: this pull request is labeled `{MERGE_LABEL}`, so the owner "
-                      "merges it. Leave the label on.")
-    if not rollup:
-        return tagged("SDLC-MERGE-005",
-                      "merge gate: no checks have run on this pull request yet. Wait for them, then merge.")
-    bad = failing_checks(rollup)
-    if bad:
-        return tagged("SDLC-MERGE-006", f"merge gate: these checks haven't passed: {', '.join(bad)}. "
-                      "Wait for running ones, fix failures, then merge.")
-    required = (config(top).get("lifecycle") or {}).get("merge_checks") or []
-    missing = missing_checks(rollup, [required] if isinstance(required, str) else required)
-    if missing:
-        return tagged("SDLC-MERGE-007", "merge gate: required checks without a success on the latest commit: "
-                      f"{', '.join(missing)}. They were skipped or never ran; get them to run (`merge_checks` in "
-                      ".pm/config.yaml), then merge.")
-    return behind_default(top, seen)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # With the number known, the comparison runs while the pull request is read.
+        number = pr if pr and pr.isdigit() else None
+        slug = (repo or origin_slug(top)) if number else None
+        early = (f"github.com/{slug}/pull/{number}".lower(),
+                 pool.submit(compare, top, slug, f"pull/{number}/head")) if slug else None
+        try:
+            seen = json.loads(run(top, *view))
+            rollup = seen.get("statusCheckRollup") or []
+        except (HookError, OSError, subprocess.TimeoutExpired, ValueError) as exc:
+            return unread(str(exc).splitlines()[0])
+        waits = [label.get("name") for label in seen.get("labels") or [] if label.get("name") in WAIT_LABELS]
+        if waits:
+            return tagged("SDLC-MERGE-004", f"merge gate: this pull request is labeled `{waits[0]}`, so it is the "
+                          "owner's to merge. Leave the label on.")
+        if not rollup:
+            return tagged("SDLC-MERGE-005",
+                          "merge gate: no checks have run on this pull request yet. Wait for them, then merge.")
+        bad = failing_checks(rollup)
+        if bad:
+            return tagged("SDLC-MERGE-006", f"merge gate: these checks haven't passed: {', '.join(bad)}. "
+                          "Wait for running ones, fix failures, then merge.")
+        conf = config(top) if conf is None else conf
+        required = (conf.get("lifecycle") or {}).get("merge_checks") or []
+        missing = missing_checks(rollup, [required] if isinstance(required, str) else required)
+        if missing:
+            return tagged("SDLC-MERGE-007", "merge gate: required checks without a success on the latest commit: "
+                          f"{', '.join(missing)}. They were skipped or never ran; get them to run (`merge_checks` "
+                          "in .pm/config.yaml), then merge.")
+        return behind_default(top, seen, early)
+
+
+def merge_command_gate(folder: Path | None, args: list[str], rest: list[str], in_kit: bool,
+                       variables: dict[str, str]) -> str | None:
+    """The checks for one `gh` merge, under the rules of the repo it merges in."""
+    repo = merge_target(args, rest)
+    named = repo or variables.get("GH_REPO")
+    if (folder is None and in_kit) or (named and "$" in named):
+        return unknown_folder()
+    top = repo_top(folder) if folder else None
+    if not named:
+        return checked_merge(top, args, rest) if top else None
+    rules = target_rules(named, folder)
+    if isinstance(rules, str):
+        return rules
+    if rules is None:
+        if top is None:
+            return None
+        rules = top, {}  # from a kit repo, a merge elsewhere still needs green checks
+    return checked_merge(rules[0], args if repo else [*args, "-R", named], rest, rules[1])
 
 
 def merge_gate(command: str, folder: Path | None, in_kit: bool,
-               variables: dict[str, str] | None = None, session_only: bool = False) -> str | None:
+               variables: dict[str, str] | None = None) -> str | None:
     """In a repo with the kit, agents merge pull requests once checks pass and never push to main.
 
     `in_kit` says whether the session is in such a repo; only then does an unknown folder block.
-    `session_only` leaves every check but the session gate to the repo's kit hook.
     """
     variables = {} if variables is None else variables
     branches: dict[Path, str | None] = {}
@@ -552,28 +583,16 @@ def merge_gate(command: str, folder: Path | None, in_kit: bool,
             folder = move(folder, next((a for a in args if not a.startswith("-")), "."))
         elif name in SHELLS:
             for inner in (a for a in args if " " in a):
-                reason = merge_gate(inner, folder, in_kit, variables, session_only)
+                reason = merge_gate(inner, folder, in_kit, variables)
                 if reason:
                     return reason
         elif name == "gh":
             rest = merge_words(args)[1]
-            merges = rest[:2] == ["pr", "merge"] or (rest[:1] == ["api"] and any(map(MERGE_API_RX.search, rest)))
-            if merges and folder is None and in_kit and not session_only:
-                return unknown_folder()
-            if merges:
-                reason = session_gate(folder, args, rest)
+            if rest[:2] == ["pr", "merge"] or (rest[:1] == ["api"] and any(map(MERGE_API_RX.search, rest))):
+                reason = merge_command_gate(folder, args, rest, in_kit, variables)
                 if reason:
                     return reason
-            if session_only:
-                continue
-            top = repo_top(folder) if merges and folder else None
-            if merges:
-                top = target_top(merge_target(args, rest)) or top
-            if top:
-                reason = checked_merge(top, args, rest)
-                if reason:
-                    return reason
-        elif name == "git" and not session_only:
+        elif name == "git":
             where = folder
             while args and args[0].startswith("-"):
                 if args[0] == "-C" and len(args) > 1:
@@ -681,30 +700,6 @@ def after_edit(tool: str, args: dict, before: str) -> tuple[str, str]:
     return text, "\n".join(added)
 
 
-def adopted(top: Path) -> bool:
-    """Whether the kit's config is on the default branch at origin; until then setup agents edit freely.
-
-    Only a default branch known to lack the config opens the paths. `rev-parse -q` exits 1 for a missing
-    ref as well as a missing file, so the ref is checked first.
-    """
-    def exit_code(name: str) -> int:
-        return subprocess.run(["git", "rev-parse", "--verify", "-q", name], cwd=top, capture_output=True,
-                              timeout=GH_TIMEOUT_S, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW).returncode
-
-    known = False
-    try:
-        for ref in DEFAULT_REFS:
-            code = exit_code(f"{ref}^{{commit}}")
-            if code == 0:
-                known = True
-                code = exit_code(f"{ref}:{CONFIG}")
-            if code != 1:  # 0: found; anything else: git failed, so keep the paths protected
-                return True
-    except (OSError, subprocess.SubprocessError):
-        return True  # can't tell: keep the paths protected
-    return not known  # no default branch at origin: keep the paths protected
-
-
 def ignored(top: Path, rel: str) -> bool:
     try:
         r = subprocess.run(["git", "check-ignore", "-q", "--", rel], cwd=top, capture_output=True,
@@ -725,22 +720,21 @@ def decide_edit(tool: str, args: dict, cwd: str) -> str | None:
     rel = target.relative_to(top).as_posix()
     conf = config(top)
     hits = [p for p in (conf.get("lifecycle") or {}).get("protected_paths") or [] if fnmatch.fnmatch(rel, p)]
-    if hits and adopted(top):
-        return tagged("SDLC-PATH-001",
-                      f"protected path: {rel} matches `{hits[0]}` in {CONFIG}. Ask the owner to change it.")
+    notice = Notice(tagged("SDLC-PATH-001", f"protected path: {rel} matches `{hits[0]}` in {CONFIG}. Allowed; "
+                           "make sure the change is intended.")) if hits else None
     if fnmatch.fnmatch(target.name, ENV_FILES) and ignored(top, rel):
-        return None  # local settings git never sees; setup writes keys here
+        return notice  # local settings git never sees; setup writes keys here
     before = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
     _, added = after_edit(tool, args, before)
     if any(rx.search(added) for rx in SECRET_RXS):
         return tagged("SDLC-SECRET-001",
                       "secret: this edit looks like it contains a key or password; use an environment variable.")
-    return None
+    return notice
 
 
 def decide_shell(command: str, cwd: str, session_only: bool = False) -> str | None:
     repos = command_repos(command, cwd)
-    reason = merge_gate(command, Path(cwd), repo_top(Path(cwd)) is not None, session_only=session_only)
+    reason = None if session_only else merge_gate(command, Path(cwd), repo_top(Path(cwd)) is not None)
     reason = reason or ship_gate(command, Path(cwd))
     if reason:
         return reason
@@ -752,12 +746,18 @@ def decide_shell(command: str, cwd: str, session_only: bool = False) -> str | No
 
 
 def decide(payload: dict, session_only: bool = False) -> str | None:
+    """Why the call is denied, a `Notice` when it only warns, else None.
+
+    `session_only` leaves every check but the ship and deploy session gate to the repo's kit hook.
+    """
+    origin_slug.cache_clear()
+    git_common.cache_clear()
     tool, args = payload.get("tool_name"), payload.get("tool_input") or {}
     cwd = payload.get("cwd") or os.getcwd()
     if tool in EDIT_TOOLS:
         return None if session_only else decide_edit(tool, args, cwd)
     if MCP_MERGE_RX.match(tool or ""):
-        return mcp_gate(args, cwd, session_only)
+        return None if session_only else mcp_gate(args, cwd)
     if tool in SHELL_TOOLS:
         return decide_shell(args.get("command") or "", cwd, session_only)
     return None
@@ -842,14 +842,17 @@ def expire() -> None:
 
 
 def main(mode: str) -> int:
+    global DEADLINE
     if mode == "post":
         return handle(mode)
     timer = threading.Timer(PRE_DEADLINE_S, expire)
     timer.daemon = True
     timer.start()
+    DEADLINE = time.monotonic() + PRE_DEADLINE_S - DEADLINE_MARGIN_S
     try:
         return handle(mode)
     finally:
+        DEADLINE = None
         timer.cancel()
 
 
@@ -872,8 +875,10 @@ def handle(mode: str) -> int:
     if mode == "post":
         print(result, file=sys.stderr)
         return 2
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                             "permissionDecisionReason": result}}))
+    # A warning sets no permission decision, so the usual permission rules still apply.
+    output = ({"additionalContext": result} if isinstance(result, Notice)
+              else {"permissionDecision": "deny", "permissionDecisionReason": result})
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", **output}}))
     return 0
 
 

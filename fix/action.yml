@@ -53,6 +53,19 @@ runs:
         claude_code_oauth_token: ${{ inputs.claude_code_oauth_token }}
         github_token: ${{ github.token }}
         claude_args: --model ${{ inputs.model }} --max-turns 40
+        # The action merges `settings` into the runner's user settings, and Claude Code runs user and
+        # project hooks together: a repo with its own copy of the hook is checked twice, to the same result.
+        settings: |
+          {
+            "hooks": {
+              "PreToolUse": [
+                {
+                  "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell",
+                  "hooks": [{"type": "command", "command": "python3 \"${{ github.action_path }}/../hooks/lifecycle.py\" pre"}]
+                }
+              ]
+            }
+          }
     - name: Check whether the fix changed the pull request
       id: after
       if: steps.rounds.outputs.allowed == 'true'

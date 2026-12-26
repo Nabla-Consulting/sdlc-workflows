@@ -35,6 +35,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -47,6 +48,8 @@ POLICY_FILES = (HERE / "sdlc.yaml", HERE.parent / "policy" / "sdlc.yaml")  # ins
 SHIP_FILE = "pm-ship.json"  # in the git dir; pm/ship.py writes it, a test checks they agree
 GH_TIMEOUT_S = 8
 LINT_TIMEOUT_S = 60
+# The harness runs the tool anyway when a hook times out, so `pre` blocks first; keep this below that timeout.
+PRE_DEADLINE_S = 45
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 EDIT_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 SHELL_TOOLS = ("Bash", "PowerShell")
@@ -831,7 +834,26 @@ def lint(payload: dict) -> str | None:
     return tagged("SDLC-LINT-001", "\n".join(problems)) if problems else None
 
 
+def expire() -> None:
+    """Block a call whose checks are still running; exits at once, whatever the main thread waits on."""
+    print(tagged("SDLC-HOOK-002", f"pm lifecycle pre hook took over {PRE_DEADLINE_S} s. Try again."),
+          file=sys.stderr, flush=True)
+    os._exit(2)
+
+
 def main(mode: str) -> int:
+    if mode == "post":
+        return handle(mode)
+    timer = threading.Timer(PRE_DEADLINE_S, expire)
+    timer.daemon = True
+    timer.start()
+    try:
+        return handle(mode)
+    finally:
+        timer.cancel()
+
+
+def handle(mode: str) -> int:
     try:
         payload = json.loads(sys.stdin.read() or "{}")
         aside = plugin_steps_aside("post" if mode == "post" else "pre", payload.get("tool_name") or "")

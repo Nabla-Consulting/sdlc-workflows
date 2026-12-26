@@ -4,8 +4,8 @@ Shared pull request checks for GitHub Actions: one test runner, one review guide
 
 - `test/`: checks out, sets up `python`, `node`, `dotnet` or `gradle`, and runs the repo's test command.
 - `review/`: reviews a pull request against `REVIEW.md` and fails unless the last line passes it.
-- `fix/`: answers an `@claude` comment, up to three rounds, with the `hooks/` checks on edits and shell commands.
-- `hooks/`: Claude Code lifecycle hooks; they act only in a repo that has `.pm/config.yaml`.
+- `fix/`: answers an `@claude` comment, up to three rounds, with the `hooks/` checks before edits and shell commands.
+- `hooks/`: Claude Code lifecycle hooks; they act only in a repo that has `.pm/config.yaml`. `fix/` wires only the check before a tool call, so it runs no lint command from the pull request branch.
 - `REVIEW.md`: the shared guide. A repo adds its own points in `REVIEW.local.md`, read from the base branch.
 
 These are composite actions, so the calling job keeps its own name as the check name.

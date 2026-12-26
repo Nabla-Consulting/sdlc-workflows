@@ -41,9 +41,7 @@ class WiredHooks(unittest.TestCase):
         git(self.repo, "init", "-q", "-b", "main")
         (self.repo / ".pm").mkdir()
         (self.repo / ".pm" / "config.yaml").write_text(
-            "lifecycle:\n  protected_paths: [infra/*]\n"
-            "  lint_extensions: [.py]\n  lint:\n    - git diff --no-index --check /dev/null {file}\n",
-            encoding="utf-8")
+            "lifecycle:\n  protected_paths: [infra/*]\n", encoding="utf-8")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-qm", "init")
         git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
@@ -60,9 +58,10 @@ class WiredHooks(unittest.TestCase):
     def write(self, rel: str) -> subprocess.CompletedProcess:
         return self.call("PreToolUse", "Write", {"file_path": str(self.repo / rel), "content": "x = 1\n"})
 
-    def test_matchers(self):
+    def test_only_the_pre_hook_is_wired(self):
+        # A post hook would run lint commands that the pull request branch chooses.
+        self.assertEqual(list(self.hooks), ["PreToolUse"])
         self.assertEqual(self.hooks["PreToolUse"][0]["matcher"].split("|"), [*EDITS, "Bash", "PowerShell"])
-        self.assertEqual(self.hooks["PostToolUse"][0]["matcher"].split("|"), list(EDITS))
 
     def test_protected_edit_is_denied(self):
         result = self.write("infra/main.tf")
@@ -80,13 +79,6 @@ class WiredHooks(unittest.TestCase):
     def test_empty_call_is_allowed(self):
         result = self.call("PreToolUse", "Write", {})
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-
-    def test_post_runs_the_lint(self):
-        path = self.repo / "app.py"
-        path.write_text("x = 1   \n", encoding="utf-8")
-        result = self.call("PostToolUse", "Write", {"file_path": str(path)})
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("SDLC-LINT-001", result.stderr)
 
 
 if __name__ == "__main__":

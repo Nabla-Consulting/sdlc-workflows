@@ -63,12 +63,6 @@ runs:
                   "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell",
                   "hooks": [{"type": "command", "command": "python3 \"${{ github.action_path }}/../hooks/lifecycle.py\" pre"}]
                 }
-              ],
-              "PostToolUse": [
-                {
-                  "matcher": "Write|Edit|MultiEdit|NotebookEdit",
-                  "hooks": [{"type": "command", "command": "python3 \"${{ github.action_path }}/../hooks/lifecycle.py\" post"}]
-                }
               ]
             }
           }
